@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, WebContentsView, Menu, ipcMain, clipboard, session } = require('electron');
+const { app, BrowserWindow, WebContentsView, Menu, ipcMain, clipboard, session, shell } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const updater = require('./updater');
@@ -10,15 +10,14 @@ const updater = require('./updater');
 // 启动页（可用环境变量 FSDOC_URL 覆盖，如他人分享的文档直链）
 const START_URL = process.env.FSDOC_URL || 'https://feishu.cn/docs/';
 
-// 允许在应用内打开的域名后缀白名单（飞书系 + 常见第三方扫码登录）
-const ALLOWED_HOSTS = [
-  'feishu.cn',      // 飞书国内主域（含 docs / passport / accounts / *.feishu.cn）
-  'feishu.com',
-  'larksuite.com',  // 飞书国际旧域
-  'larkoffice.com', // 飞书国际新域
-  'open.weixin.qq.com',   // 微信扫码登录
-  'work.weixin.qq.com',   // 企业微信扫码登录
-];
+// 飞书「在客户端里打开网页」的 applink。这个页面自己不展示内容，
+// 只会再跳 feishu:// 去唤起官方客户端；本应用把协议拦掉之后，网页就打不开。
+const APPLINK_HOSTS = new Set([
+  'applink.feishu.cn',
+  'applink.feishu.com',
+  'applink.larksuite.com',
+  'applink.larkoffice.com',
+]);
 
 // 伪装成 Chrome，避免飞书识别出 Electron/嵌入式浏览器而降级或跳转
 const USER_AGENT =
@@ -33,18 +32,65 @@ const STATE_FILE = path.join(app.getPath('userData'), 'tabs-state.json');
 
 // ============ 工具函数 ============
 
-function isAllowedUrl(raw) {
+function isHttpUrl(raw) {
   let u;
   try {
     u = new URL(raw);
   } catch {
     return false;
   }
-  if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
-  const h = u.hostname.toLowerCase();
-  return ALLOWED_HOSTS.some(
-    (allowed) => h === allowed || h.endsWith('.' + allowed)
-  );
+  return u.protocol === 'https:' || u.protocol === 'http:';
+}
+
+// 主框架能直接打开的地址：普通网页，以及 about/blob/data（空白页、下载）。
+// file: 和 feishu:// 这类自定义协议不放行。
+function isTopLevelUrl(raw) {
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    return false;
+  }
+  return ['http:', 'https:', 'about:', 'blob:', 'data:'].includes(u.protocol);
+}
+
+function decodeHttpParam(value) {
+  let v = (value || '').trim();
+  for (let i = 0; i < 2; i++) {
+    if (isHttpUrl(v)) return v;
+    try {
+      const next = decodeURIComponent(v);
+      if (next === v) break;
+      v = next;
+    } catch {
+      break;
+    }
+  }
+  return isHttpUrl(v) ? v : null;
+}
+
+// 飞书把外链包成 applink 或 feishu://client/web_url/open?url=...
+// 拆出里面的 http(s) 地址，在本应用里打开，而不是停在「请安装飞书」页。
+function unwrapWebUrl(raw) {
+  let current = raw;
+  for (let i = 0; i < 3; i++) {
+    let u;
+    try {
+      u = new URL(current);
+    } catch {
+      return current;
+    }
+    const path = u.pathname.replace(/\/+$/, '');
+    const host = u.hostname.toLowerCase();
+    const applink = APPLINK_HOSTS.has(host) && path === '/client/web_url/open';
+    const custom = (u.protocol === 'feishu:' || u.protocol === 'lark:' || u.protocol === 'larksuite:')
+      && (path === '/web_url/open' || path === '/client/web_url/open');
+    if (!applink && !custom) return current;
+    const inner = decodeHttpParam(u.searchParams.get('url'));
+    if (!inner) return current;
+    current = inner;
+  }
+  return current;
 }
 
 // 子框架（iframe）导航：飞书文档会内嵌第三方内容，所以允许任意 http(s) 域名；
@@ -224,15 +270,16 @@ function addTab(url, { activate = true, opener = null } = {}) {
     const wc = view.webContents;
     const items = [];
 
-    if (params.linkURL && isAllowedUrl(params.linkURL)) {
+    const link = params.linkURL && unwrapWebUrl(params.linkURL);
+    if (link && isHttpUrl(link)) {
       items.push(
-        { label: '在新标签页中打开', click: () => addTab(params.linkURL, { activate: true, opener: wc }) },
-        { label: '在后台标签页中打开', click: () => addTab(params.linkURL, { activate: false }) },
+        { label: '在新标签页中打开', click: () => addTab(link, { activate: true, opener: wc }) },
+        { label: '在后台标签页中打开', click: () => addTab(link, { activate: false }) },
         {
           label: '在分屏窗格中打开',
-          click: () => splitWith(addTab(params.linkURL, { activate: false })),
+          click: () => splitWith(addTab(link, { activate: false })),
         },
-        { label: '复制链接地址', click: () => clipboard.writeText(params.linkURL) },
+        { label: '复制链接地址', click: () => clipboard.writeText(link) },
         { type: 'separator' },
       );
     }
@@ -357,10 +404,10 @@ function scheduleSave() {
 function saveState() {
   clearTimeout(saveTimer);
   try {
-    // 页面尚未加载完时 getURL() 返回空，退回 tab 初始 url；非白名单 url 不存
+    // 页面尚未加载完时 getURL() 返回空，退回 tab 初始 url；只存 http(s)
     const entries = tabs
       .map((t) => ({ id: t.id, url: t.view.webContents.getURL() || t.url }))
-      .filter((e) => e.url && isAllowedUrl(e.url));
+      .filter((e) => e.url && isHttpUrl(e.url));
 
     const idxOf = (id) => entries.findIndex((e) => e.id === id);
     const state = {
@@ -381,7 +428,7 @@ function restoreTabs() {
   let restored = false;
   try {
     const s = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-    const urls = ((s && s.tabs) || []).map((t) => t.url).filter(isAllowedUrl);
+    const urls = ((s && s.tabs) || []).map((t) => t.url).filter(isHttpUrl);
     if (urls.length) {
       const active = Math.min(s.activeIndex | 0, urls.length - 1);
       const ids = urls.map((u, i) => addTab(u, { activate: i === active }));
@@ -517,26 +564,37 @@ app.setAboutPanelOptions({
 
 app.on('web-contents-created', (_event, contents) => {
   // 拦截 window.open / target=_blank / Cmd+点击 / 右键"在新标签页打开"：
-  //   - 白名单链接 -> 新 tab（Cmd/中键后台打开），绝不弹独立窗口、不落系统浏览器
-  //   - 其他（含 feishu:// 唤起客户端）-> 直接吞掉
+  //   - http(s)，含被 applink 包住的外链 -> 新 tab（Cmd/中键后台打开）
+  //   - 绝不弹独立窗口、不落系统浏览器
+  //   - feishu:// 等唤起客户端、且里面没有网页地址的 -> 直接吞掉
   contents.setWindowOpenHandler(({ url, disposition }) => {
-    if (isAllowedUrl(url)) {
+    const target = unwrapWebUrl(url);
+    if (isHttpUrl(target)) {
       const background = disposition === 'background-tab';
       // opener：分屏时让新文档在"发起点击的那个窗格"里替换显示
-      addTab(url, { activate: !background, opener: contents });
+      addTab(target, { activate: !background, opener: contents });
     }
     return { action: 'deny' };
   });
 
   // 拦截页内导航：
-  //   - 白名单 https 链接 -> 放行（飞书 SPA 路由不受影响）
-  //   - feishu:// 等自定义协议 -> 阻止，防止唤起飞书主客户端
-  //   - 非白名单域名 -> 阻止，不跳系统浏览器
-  //   - 主框架：必须白名单；子框架(iframe)：放行 http(s)，但拦自定义协议
+  //   - http(s) -> 放行（飞书文档和外链都在应用内打开）
+  //   - applink / feishu:// 里夹着的网页地址 -> 改去打开那个网页
+  //   - 其余自定义协议 -> 阻止，防止唤起飞书主客户端
+  //   - 子框架(iframe)：放行 http(s)，但拦自定义协议
   //   - will-navigate 管不到 iframe，也管不到服务端 302 重定向，所以用 will-frame-navigate + will-redirect
   const guard = (event) => {
-    const ok = event.isMainFrame ? isAllowedUrl(event.url) : isSafeSubframeUrl(event.url);
-    if (!ok) event.preventDefault();
+    if (!event.isMainFrame) {
+      if (!isSafeSubframeUrl(event.url)) event.preventDefault();
+      return;
+    }
+    const target = unwrapWebUrl(event.url);
+    if (target !== event.url && isHttpUrl(target)) {
+      event.preventDefault();
+      if (!contents.isDestroyed()) contents.loadURL(target);
+      return;
+    }
+    if (!isTopLevelUrl(event.url)) event.preventDefault();
   };
   contents.on('will-frame-navigate', guard);
   contents.on('will-redirect', guard);
@@ -590,6 +648,7 @@ ipcMain.on('tab-context', (_e, id) => {
   }
   items.push(
     { type: 'separator' },
+    { label: '用默认浏览器打开', enabled: isHttpUrl(url), click: () => shell.openExternal(url) },
     { label: '复制链接地址', click: () => clipboard.writeText(url) },
     { label: '刷新', click: () => t.view.webContents.reload() },
     { type: 'separator' },
