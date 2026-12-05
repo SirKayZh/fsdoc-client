@@ -1,9 +1,11 @@
 'use strict';
 
 const { app, BrowserWindow, WebContentsView, Menu, ipcMain, clipboard, session, shell } = require('electron');
+const { execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const updater = require('./updater');
+const { planHibernation } = require('./hibernate');
 
 // ============ 配置区 ============
 
@@ -26,6 +28,14 @@ const USER_AGENT =
 
 // 顶部 tab 栏高度（px）
 const TABBAR_HEIGHT = 40;
+
+// 每个标签都是一整份飞书编辑器。开几个就各占一份内存，藏在后面也继续跑协作和画布。
+// 看不见的页面：刚离开的那份先留几秒，把未保存内容发出去；更早的马上卸掉，只留地址和标题。
+// 内存还松时，刚离开的那份最多再留一分钟，切回去不用重载。内存吃紧时这几秒一过就卸。
+// 内存已经告急时，看不见的立刻全卸。
+const AUTOSAVE_GRACE_MS = 8000;
+const MAX_HIDDEN_LIVE = 1;
+const WARM_HOLD_MS = 60 * 1000;
 
 // tab 列表持久化文件（重启恢复上次打开的文档）
 const STATE_FILE = path.join(app.getPath('userData'), 'tabs-state.json');
@@ -108,9 +118,12 @@ function isSafeSubframeUrl(raw) {
 // ============ Tab 管理 ============
 
 let win = null;
-let tabs = []; // [{ id, view, title, favicon, url }]，数组顺序 = tab 栏显示顺序
+let tabs = []; // [{ id, view|null, title, favicon, url, lastFocused, unfocusedAt }]，数组顺序 = tab 栏显示顺序
 let activeId = null; // 当前焦点 tab（分屏时 = 当前聚焦的那个窗格）
 let nextId = 1;
+let restoring = false; // 恢复标签时不要把写到一半的状态存回去
+let reclaimTimer = null;
+const dropping = new WeakSet(); // 主动卸掉的页面，崩溃恢复不要把它重新加载起来
 
 // 分屏状态：null = 单屏；否则两个窗格各显示一个 tab。
 // 不变量：分屏时 activeId 一定是 left / right 之一。
@@ -132,8 +145,9 @@ function updateTabbar() {
   win.webContents.send('tabs-updated', {
     tabs: tabs.map((t) => ({
       id: t.id,
-      title: t.title || '加载中…',
+      title: t.title || (t.view ? '加载中…' : '新标签页'),
       favicon: t.favicon || null,
+      asleep: !t.view,
     })),
     activeId,
     split: split ? { left: split.left, right: split.right, ratio: split.ratio, gap: SPLIT_GAP } : null,
@@ -142,7 +156,27 @@ function updateTabbar() {
   win.setTitle(at && at.title ? at.title : '飞书文档');
 }
 
-// 计算每个 tab 的显示区域：单屏 = 活动 tab 铺满；分屏 = 左右两窗格；其余 tab 隐藏（不渲染，省资源）
+function wcOf(t) {
+  if (!t || !t.view) return null;
+  const wc = t.view.webContents;
+  if (!wc || wc.isDestroyed()) return null;
+  return wc;
+}
+
+function captureUrl(t) {
+  const wc = wcOf(t);
+  if (!wc) return t ? t.url : '';
+  try {
+    const live = wc.getURL();
+    if (live && isHttpUrl(live)) t.url = live;
+  } catch {
+    // 页面正在关掉
+  }
+  return t.url;
+}
+
+// 计算每个 tab 的显示区域：单屏 = 活动 tab 铺满；分屏 = 左右两窗格。
+// 没在看的页面先藏起来并静音；到点再由 reclaimHidden 把进程卸掉。
 function layout() {
   if (!win || win.isDestroyed()) return;
   const [w, h] = win.getContentSize();
@@ -160,14 +194,104 @@ function layout() {
   }
 
   for (const t of tabs) {
+    const wc = wcOf(t);
+    if (!wc) continue;
     const b = shown.get(t.id);
     if (b) {
       t.view.setBounds(b);
       t.view.setVisible(true);
+      try { wc.setAudioMuted(false); } catch { /* ignore */ }
     } else {
+      // 不要把隐藏页缩成 0：飞书会跟着狂算布局。藏起来、节流、静音即可。
       t.view.setVisible(false);
+      try { wc.setBackgroundThrottling(true); } catch { /* ignore */ }
+      try { wc.setAudioMuted(true); } catch { /* ignore */ }
     }
   }
+}
+
+function visibleIdList() {
+  if (split) return [split.left, split.right];
+  if (activeId !== null) return [activeId];
+  return [];
+}
+
+let pressureCache = { at: 0, level: 0 };
+// macOS kern.memorystatus_vm_pressure_level：0 正常，1 预警，2 及以上已经顶不住。
+function memoryLevel() {
+  const now = Date.now();
+  if (now - pressureCache.at < 5000) return pressureCache.level;
+  pressureCache.at = now;
+  pressureCache.level = 0;
+  if (process.platform === 'darwin') {
+    try {
+      const out = execFileSync('sysctl', ['-n', 'kern.memorystatus_vm_pressure_level'], {
+        encoding: 'utf8',
+        timeout: 500,
+      });
+      pressureCache.level = parseInt(String(out).trim(), 10) || 0;
+    } catch {
+      pressureCache.level = 0;
+    }
+  }
+  return pressureCache.level;
+}
+
+function hiddenLiveTabs() {
+  const visible = new Set(visibleIdList());
+  return tabs
+    .filter((t) => wcOf(t) && !visible.has(t.id))
+    .sort((a, b) => (b.lastFocused || 0) - (a.lastFocused || 0));
+}
+
+function reclaimHidden() {
+  const hidden = hiddenLiveTabs();
+  const now = Date.now();
+  const level = memoryLevel();
+  const plan = planHibernation(hidden.map((t) => ({
+    ageMs: now - (t.unfocusedAt || now),
+  })), {
+    graceMs: AUTOSAVE_GRACE_MS,
+    maxHiddenLive: MAX_HIDDEN_LIVE,
+    // 预警时不再把刚离开的文档多留一分钟，避免内存一直压在警戒线上。
+    warmHoldMs: level >= 1 ? AUTOSAVE_GRACE_MS : WARM_HOLD_MS,
+    memoryCritical: level >= 2,
+  });
+
+  let discarded = false;
+  for (const i of plan.discard) {
+    if (hidden[i] && hidden[i].view) {
+      discardTab(hidden[i]);
+      discarded = true;
+    }
+  }
+
+  clearTimeout(reclaimTimer);
+  reclaimTimer = null;
+  if (plan.retryMs !== null) {
+    reclaimTimer = setTimeout(reclaimHidden, Math.max(250, plan.retryMs + 40));
+  }
+  if (discarded) updateTabbar();
+}
+
+// 让正在看的标签一定有页面，并记下谁刚刚被盖住。
+function syncVisibility() {
+  const visible = new Set(visibleIdList());
+  const now = Date.now();
+  for (const id of visible) {
+    const t = tabs.find((x) => x.id === id);
+    if (t) ensureView(t);
+  }
+  for (const t of tabs) {
+    if (visible.has(t.id)) {
+      t.unfocusedAt = 0;
+      t.lastFocused = now;
+    } else if (t.view && !t.unfocusedAt) {
+      t.unfocusedAt = now;
+    }
+  }
+  layout();
+  reclaimHidden();
 }
 
 // 激活 tab。分屏时：点到窗格内的 tab = 切换焦点；点到窗格外的 tab = 替换当前聚焦的窗格
@@ -179,8 +303,9 @@ function setActive(id, focus = true) {
     else split.left = id;
   }
   activeId = id;
-  layout();
-  if (focus) t.view.webContents.focus();
+  syncVisibility();
+  const wc = wcOf(t);
+  if (focus && wc) wc.focus();
   updateTabbar();
   saveState();
 }
@@ -201,8 +326,9 @@ function splitWith(id) {
     split = { left: activeId, right: id, ratio: 0.5 };
   }
   activeId = id;
-  layout();
-  t.view.webContents.focus();
+  syncVisibility();
+  const wc = wcOf(t);
+  if (wc) wc.focus();
   updateTabbar();
   saveState();
 }
@@ -210,9 +336,9 @@ function splitWith(id) {
 function exitSplit() {
   if (!split) return;
   split = null;
-  layout();
-  const t = activeTab();
-  if (t) t.view.webContents.focus();
+  syncVisibility();
+  const wc = wcOf(activeTab());
+  if (wc) wc.focus();
   updateTabbar();
   saveState();
 }
@@ -254,16 +380,47 @@ function moveTab(id, toIndex) {
   saveState();
 }
 
-function addTab(url, { activate = true, opener = null } = {}) {
-  const id = nextId++;
+function killView(t) {
+  const view = t.view;
+  if (!view) return;
+  captureUrl(t);
+  t.view = null;
+  const wc = view.webContents;
+  if (wc && !wc.isDestroyed()) dropping.add(wc);
+  try {
+    if (win && !win.isDestroyed()) win.contentView.removeChildView(view);
+  } catch {
+    // 视图已经不在窗口上
+  }
+  if (wc && !wc.isDestroyed()) {
+    try { wc.stop(); } catch { /* ignore */ }
+    // 不走 beforeunload：休眠是为了把进程放掉，不能被页面拦住，也不能弹出关不掉的对话框
+    try { wc.close({ waitForBeforeUnload: false }); } catch { /* ignore */ }
+  }
+}
+
+function discardTab(t) {
+  killView(t);
+}
+
+function ensureView(t) {
+  if (wcOf(t)) return;
+  t.view = null;
+  attachView(t);
+}
+
+function attachView(tab) {
+  const id = tab.id;
   const view = new WebContentsView({
     webPreferences: {
       preload: path.join(__dirname, 'pane-preload.js'),
       contextIsolation: true,
       sandbox: true,
       spellcheck: false,
+      backgroundThrottling: true,
     },
   });
+  tab.view = view;
 
   // 原生右键菜单（WebContentsView 默认没有）：链接 → 新标签页打开
   view.webContents.on('context-menu', (_e, params) => {
@@ -316,36 +473,58 @@ function addTab(url, { activate = true, opener = null } = {}) {
   });
 
   // 页内跳转（含飞书 SPA 的 pushState）后保存 URL，崩溃/强杀后也能恢复到最近的位置
-  view.webContents.on('did-navigate', scheduleSave);
-  view.webContents.on('did-navigate-in-page', scheduleSave);
+  const remember = () => {
+    const t = tabs.find((x) => x.id === id);
+    if (t) captureUrl(t);
+    scheduleSave();
+  };
+  view.webContents.on('did-navigate', remember);
+  view.webContents.on('did-navigate-in-page', remember);
 
   // 渲染进程崩溃/被杀：自动重新加载，避免窗格永远空白（10 秒内最多自动恢复 3 次，防止死循环）
+  // 主动休眠卸掉的页面也会走到这里，不能再把它拉起来。
   let crashTimes = [];  // quitting 见文件底部：退出过程中不再自动恢复
   view.webContents.on('render-process-gone', (_e, details) => {
-    if (details.reason === 'clean-exit' || quitting) return;
+    if (dropping.has(view.webContents) || details.reason === 'clean-exit' || quitting) return;
     const now = Date.now();
     crashTimes = crashTimes.filter((x) => now - x < 10000);
     crashTimes.push(now);
     if (crashTimes.length > 3) return;
     setTimeout(() => {
       const wc = view.webContents;
-      if (!wc.isDestroyed()) wc.reload();
+      if (dropping.has(wc) || wc.isDestroyed()) return;
+      wc.reload();
     }, 300);
   });
 
-  tabs.push({ id, view, title: '', favicon: null, url });
   win.contentView.addChildView(view);
-  view.webContents.loadURL(url);
+  view.webContents.loadURL(tab.url).catch(() => {
+    // 加载中被卸掉会 ERR_ABORTED
+  });
+}
+
+function addTab(url, { activate = true, opener = null, title = '', favicon = null } = {}) {
+  const id = nextId++;
+  const tab = {
+    id,
+    view: null,
+    title: typeof title === 'string' ? title : '',
+    favicon: typeof favicon === 'string' && favicon.length <= 4096 ? favicon : null,
+    url,
+    lastFocused: 0,
+    unfocusedAt: 0,
+  };
+  tabs.push(tab);
 
   if (activate) {
     // 分屏时，若新 tab 是从某个窗格里点出来的，就在"那个窗格"里替换显示，而不是替换另一个窗格
     if (split && opener) {
-      const from = tabs.find((x) => x.view.webContents === opener);
+      const from = tabs.find((x) => wcOf(x) === opener);
       if (from && inSplit(from.id)) activeId = from.id;
     }
     setActive(id);
   } else {
-    layout();
+    // 后台打开的标签先不加载。点进去才创建页面，避免一次开一串文档把机器拖死。
     updateTabbar();
     saveState();
   }
@@ -357,8 +536,7 @@ function closeTab(id) {
   if (idx === -1) return;
   const t = tabs[idx];
   tabs.splice(idx, 1);
-  win.contentView.removeChildView(t.view);
-  t.view.webContents.close();
+  killView(t);
 
   // 关掉的是分屏里的 tab → 退出分屏，留下另一个窗格的 tab
   let refocus = false;
@@ -375,13 +553,15 @@ function closeTab(id) {
   } else if (activeId === id) {
     const next = tabs[Math.min(idx, tabs.length - 1)];
     setActive(next.id);
+  } else if (refocus) {
+    syncVisibility();
+    const wc = wcOf(activeTab());
+    if (wc) wc.focus();
+    updateTabbar();
   } else {
     layout();
     updateTabbar();
-    if (refocus) {
-      const a = activeTab();
-      if (a) a.view.webContents.focus();
-    }
+    reclaimHidden();
   }
   saveState();
 }
@@ -403,15 +583,31 @@ function scheduleSave() {
 
 function saveState() {
   clearTimeout(saveTimer);
+  if (restoring) return;
   try {
-    // 页面尚未加载完时 getURL() 返回空，退回 tab 初始 url；只存 http(s)
+    // 页面尚未加载完时 getURL() 返回空，退回 tab 记下的 url；只存 http(s)
+    // 休眠后 view 为空，用上次记下的地址和标题，重开不用把每个文档都拉起来才知道名字
     const entries = tabs
-      .map((t) => ({ id: t.id, url: t.view.webContents.getURL() || t.url }))
+      .map((t) => {
+        const url = captureUrl(t);
+        const favicon = t.favicon && t.favicon.length <= 4096 ? t.favicon : undefined;
+        return {
+          id: t.id,
+          url,
+          title: t.title || undefined,
+          favicon,
+        };
+      })
       .filter((e) => e.url && isHttpUrl(e.url));
 
     const idxOf = (id) => entries.findIndex((e) => e.id === id);
     const state = {
-      tabs: entries.map((e) => ({ url: e.url })),
+      tabs: entries.map((e) => {
+        const item = { url: e.url };
+        if (e.title) item.title = e.title;
+        if (e.favicon) item.favicon = e.favicon;
+        return item;
+      }),
       activeIndex: Math.max(0, idxOf(activeId)),
     };
     // 分屏用"过滤后的下标"保存，避免被丢弃的 tab 让下标错位
@@ -426,13 +622,17 @@ function saveState() {
 
 function restoreTabs() {
   let restored = false;
+  restoring = true;
   try {
     const s = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-    const urls = ((s && s.tabs) || []).map((t) => t.url).filter(isHttpUrl);
-    if (urls.length) {
-      const active = Math.min(s.activeIndex | 0, urls.length - 1);
-      const ids = urls.map((u, i) => addTab(u, { activate: i === active }));
-
+    const items = ((s && s.tabs) || []).filter((t) => t && isHttpUrl(t.url));
+    if (items.length) {
+      const ids = items.map((item) => addTab(item.url, {
+        activate: false,
+        title: typeof item.title === 'string' ? item.title : '',
+        favicon: typeof item.favicon === 'string' ? item.favicon : null,
+      }));
+      const active = Math.min(Math.max(s.activeIndex | 0, 0), ids.length - 1);
       const sp = s.split;
       if (sp && ids[sp.left] !== undefined && ids[sp.right] !== undefined && sp.left !== sp.right) {
         split = {
@@ -442,15 +642,23 @@ function restoreTabs() {
         };
         // 保持不变量：聚焦的 tab 必须是两个窗格之一
         activeId = inSplit(ids[active]) ? ids[active] : split.right;
-        layout();
-        updateTabbar();
+      } else {
+        activeId = ids[active];
       }
+      // 只加载眼前这一两个，其余留到点开再加载
+      syncVisibility();
+      const wc = wcOf(activeTab());
+      if (wc) wc.focus();
+      updateTabbar();
       restored = true;
     }
   } catch {
     // 无状态文件或损坏，走默认
+  } finally {
+    restoring = false;
   }
   if (!restored) addTab(START_URL);
+  else saveState();
 }
 
 // ============ 窗口 ============
@@ -468,13 +676,18 @@ function createWindow() {
     webPreferences: {
       preload: path.join(__dirname, 'tabbar-preload.js'),
       contextIsolation: true,
+      backgroundThrottling: true,
+      spellcheck: false,
     },
   });
 
   win.once('ready-to-show', () => win.show());
   win.on('resize', layout);
   // 窗口关闭时（webContents 尚未销毁）保存 tab 列表，before-quit 时已销毁会失败
-  win.on('close', saveState);
+  win.on('close', () => {
+    clearTimeout(reclaimTimer);
+    saveState();
+  });
   win.loadFile('tabbar.html');
   win.webContents.once('did-finish-load', restoreTabs);
 }
@@ -482,19 +695,19 @@ function createWindow() {
 // ============ 导航与回退 ============
 
 function goBack() {
-  const t = activeTab();
-  if (t) t.view.webContents.navigationHistory.goBack();
+  const wc = wcOf(activeTab());
+  if (wc) wc.navigationHistory.goBack();
 }
 
 function goForward() {
-  const t = activeTab();
-  if (t) t.view.webContents.navigationHistory.goForward();
+  const wc = wcOf(activeTab());
+  if (wc) wc.navigationHistory.goForward();
 }
 
 // 缩放 / 刷新必须作用在"当前文档"上（菜单角色默认作用于 tab 栏页面）
 function withActive(fn) {
-  const t = activeTab();
-  if (t && !t.view.webContents.isDestroyed()) fn(t.view.webContents);
+  const wc = wcOf(activeTab());
+  if (wc) fn(wc);
 }
 function zoomBy(delta) {
   withActive((wc) => {
@@ -603,7 +816,7 @@ app.on('web-contents-created', (_event, contents) => {
 // 文档里 window.open 打开的链接若其实是附件下载，会留下一个空白 tab：下载结束后自动关掉它
 function installDownloadGuard() {
   session.defaultSession.on('will-download', (_e, item, wc) => {
-    const t = tabs.find((x) => x.view.webContents === wc);
+    const t = tabs.find((x) => wcOf(x) === wc);
     if (!t || wc.getURL()) return; // 只处理"从没加载出任何页面"的空白 tab
     item.once('done', () => {
       const cur = tabs.find((x) => x.id === t.id);
@@ -619,7 +832,7 @@ ipcMain.on('tab-close', (_e, id) => closeTab(id));
 ipcMain.on('tab-new', () => addTab(START_URL));
 // 分屏时用户点了某个窗格 → 切换聚焦窗格（该页面已经拿到键盘焦点，这里只同步状态，不再 focus()）
 ipcMain.on('pane-focus', (e) => {
-  const t = tabs.find((x) => x.view.webContents === e.sender);
+  const t = tabs.find((x) => wcOf(x) === e.sender);
   if (!t || !inSplit(t.id) || activeId === t.id) return;
   activeId = t.id;
   updateTabbar();
@@ -633,7 +846,7 @@ ipcMain.on('split-ratio', (_e, ratio, commit) => setSplitRatio(ratio, !!commit))
 ipcMain.on('tab-context', (_e, id) => {
   const t = tabs.find((x) => x.id === id);
   if (!t) return;
-  const url = t.view.webContents.getURL() || t.url;
+  const url = captureUrl(t);
   const items = [];
 
   if (split) {
@@ -650,7 +863,22 @@ ipcMain.on('tab-context', (_e, id) => {
     { type: 'separator' },
     { label: '用默认浏览器打开', enabled: isHttpUrl(url), click: () => shell.openExternal(url) },
     { label: '复制链接地址', click: () => clipboard.writeText(url) },
-    { label: '刷新', click: () => t.view.webContents.reload() },
+    {
+      label: '刷新',
+      click: () => {
+        ensureView(t);
+        const wc = wcOf(t);
+        if (!wc) return;
+        if (!visibleIdList().includes(t.id)) {
+          // 刷新一个没在看的标签：给它一段宽限，别刚加载就被卸掉
+          const now = Date.now();
+          t.lastFocused = now;
+          t.unfocusedAt = now;
+          reclaimHidden();
+        }
+        wc.reload();
+      },
+    },
     { type: 'separator' },
     { label: '关闭标签页', click: () => closeTab(id) },
     { label: '关闭其他标签页', enabled: tabs.length > 1, click: () => closeOtherTabs(id) },
@@ -672,6 +900,7 @@ if (!gotLock) {
   });
   app.whenReady().then(() => {
     installDownloadGuard(); // session 必须在 ready 之后才能取到
+    try { session.defaultSession.setSpellCheckerEnabled(false); } catch { /* ignore */ }
     buildMenu();
     createWindow();
     updater.init(); // 自动更新：清备份 + 启动静默检查 + 每 6 小时复查
@@ -687,5 +916,9 @@ app.on('activate', () => {
 });
 
 let quitting = false;
-app.on('before-quit', () => { quitting = true; saveState(); });
+app.on('before-quit', () => {
+  quitting = true;
+  clearTimeout(reclaimTimer);
+  saveState();
+});
 app.on('window-all-closed', () => app.quit());

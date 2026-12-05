@@ -25,7 +25,7 @@ ditto "$SRC" "$APP"
 RES="$APP/Contents/Resources"
 rm -rf "$RES/default_app.asar" "$RES/app"
 mkdir -p "$RES/app"
-cp package.json main.js updater.js tabbar.html tabbar-preload.js pane-preload.js "$RES/app/"
+cp package.json main.js hibernate.js updater.js tabbar.html tabbar-preload.js pane-preload.js "$RES/app/"
 # 图标文件名带版本号：macOS 的 iconservices 缓存按文件路径做 key，
 # 固定叫 icon.icns 时换图标会命中旧缓存（Dock 显示旧 logo），改名强制重渲染
 ICON_FILE="AppIcon-$VERSION.icns"

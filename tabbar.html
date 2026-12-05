@@ -67,6 +67,9 @@
     }
     .tab.in-split.active { background: #ffffff; }
     .tab.dragging { opacity: 0.4; }
+    /* 页面已卸掉、只留标题：点开会重新加载 */
+    .tab.asleep .title { color: #8a8f99; }
+    .tab.asleep img, .tab.asleep .ph { opacity: 0.45; }
     /* 拖动排序时的插入位置指示线 */
     .tab.drop-before::after,
     .tab.drop-after::after {
@@ -187,10 +190,11 @@
         const inSplit = !!sp && (t.id === sp.left || t.id === sp.right);
         div.className = 'tab'
           + (t.id === state.activeId ? ' active' : '')
-          + (inSplit ? ' in-split' : '');
+          + (inSplit ? ' in-split' : '')
+          + (t.asleep ? ' asleep' : '');
         div.dataset.id = String(t.id);
         div.draggable = true;
-        div.title = t.title;
+        div.title = t.asleep ? (t.title + '（已释放，点开重新加载）') : t.title;
 
         if (t.favicon) {
           const img = document.createElement('img');
