@@ -2,7 +2,7 @@
   "name": "fsdoc-client",
   "productName": "飞书文档",
   "version": "0.5.1",
-  "description": "轻量飞书文档 Mac 客户端：只包文档，链接全部在应用内打开，不跳系统浏览器",
+  "description": "轻量飞书文档 Mac 客户端：只包文档，链接在应用内以标签页打开，支持分屏。看不见的标签会休眠，把内存还给正在看的文档",
   "main": "main.js",
   "scripts": {
     "start": "electron .",

@@ -4,7 +4,7 @@
 
 ## 安装
 
-**方式一：dmg 安装**（`npm run build` 自己打包，见下文）→ 打开 dmg，把「飞书文档」拖进「应用程序」。
+**方式一：dmg 安装** → 打开 [最新 Release](https://github.com/SirKayZh/fsdoc-client/releases/latest) 里的 `FeishuDocs-<版本>-arm64.dmg`（当前是 [v0.5.1](https://github.com/SirKayZh/fsdoc-client/releases/tag/v0.5.1)），把「飞书文档」拖进「应用程序」。只有 macOS arm64，没有 Windows 安装包。自己打包见下文。
 
 > 应用使用 ad-hoc 签名（未经 Apple 公证）。别的电脑首次打开若提示"无法验证开发者"：右键应用 → 打开；或终端执行
 > `xattr -cr /Applications/飞书文档.app`。
@@ -33,7 +33,8 @@ npm start
 
 - **拖动排序**：按住标签左右拖动，蓝色竖线标出插入位置，松手生效；顺序会随退出保存。
 - 点标签切换；中键 / 点 ✕ 关闭；`Cmd+T` 新建；`Cmd+W` 关闭；右键标签有菜单（分屏、用默认浏览器打开、复制链接、刷新、关闭、关闭其他）。
-- 退出后重开，标签页（和分屏状态）自动恢复。
+- 退出后重开，标签页（和分屏状态）自动恢复。标题和图标会一起记下来，重开时不用把每个文档都拉起来才知道名字。
+- **休眠**（v0.5.1 起）：每个标签都是一整份飞书编辑器，藏在后面也会继续占内存。切走后先留几秒，把未保存内容发出去；内存还松时，刚离开的那份最多再留一分钟，切回去不用重载。更早的页面会卸掉，只留地址和标题。内存告急时，看不见的页面立刻全卸。已释放的标签变灰，提示「已释放，点开重新加载」。后台新开的标签先不加载，点进去才打开。退出再开时只加载眼前这一两个。
 
 ## 分屏（两个文档左右对照）
 
@@ -87,11 +88,11 @@ npm run build
 # 2. 提交并推送到 main（推送按你的习惯手动执行）
 
 # 3. 建 Release：tag 用 vX.Y.Z，上传两个资产（资产名必须 ASCII——GitHub 会清掉中文字符）
-gh release create v0.5.1 dist/FeishuDocs-0.5.1-arm64.dmg dist/FeishuDocs-0.5.1-arm64.zip \
-  --title "v0.5.1" --notes "更新说明写这里"
+gh release create v0.5.2 dist/FeishuDocs-0.5.2-arm64.dmg dist/FeishuDocs-0.5.2-arm64.zip \
+  --title "v0.5.2" --notes "更新说明写这里"
 ```
 
-已安装旧版本的用户会在启动（或最多 6 小时内）收到升级提醒；Release 里必须带 `FeishuDocs-<版本>-<架构>.zip` 资产，否则自动更新降级为打开发布页。
+当前已发布 **v0.5.1**（看不见的标签休眠卸进程）。已安装旧版本的用户会在启动（或最多 6 小时内）收到升级提醒；Release 里必须带 `FeishuDocs-<版本>-<架构>.zip` 资产，否则自动更新降级为打开发布页。本次及以往都只有 macOS arm64 的 dmg 和 zip，没有 exe。
 
 ## 打包成 .app / .dmg
 
